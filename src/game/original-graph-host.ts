@@ -285,7 +285,10 @@ class BrowserAudio {
   private readonly voices = new Map<string, { source: AudioBufferSourceNode; gain: GainNode; panner?: StereoPannerNode }>()
   private readonly buffers = new Map<string, Promise<AudioBuffer | undefined>>()
   /** The play request still waiting for its buffer, per sound; stop() cancels it. */
-  private readonly pending = new Map<string, object>()
+  private readonly pending = new Map<string, { file: string; loop: boolean; sound: OriginalObject }>()
+  private readonly owners = new Map<string, OriginalObject>()
+  private readonly lastStarts = new Map<string, number>()
+  private disposed = false
   private readonly contextOf: () => OriginalContext
 
   constructor(install: OriginalInstall, context: () => OriginalContext) {
@@ -298,7 +301,8 @@ class BrowserAudio {
   }
 
   private ensureContext(): AudioContext | undefined {
-    if (this.context) { void this.context.resume(); return this.context }
+    if (this.disposed) return undefined
+    if (this.context) { if (this.context.state === 'suspended') void this.context.resume().catch(() => {}); return this.context }
     try { this.context = new AudioContext() } catch { return undefined }
     return this.context
   }
@@ -310,9 +314,9 @@ class BrowserAudio {
     return sound && originalIsChildClassOf(sound.classId, CKCID.WAVESOUND) ? sound : undefined
   }
 
-  private soundFile(name: string): string | undefined {
+  private key(name: string): string {
     const sound = this.soundObject(name)
-    return sound && typeof sound.state.fileName === 'string' ? sound.state.fileName : undefined
+    return sound ? originalObjectReference(sound.id) : name
   }
 
   /** The first recorded format the browser decodes; the pack's order is the preference. */
@@ -349,24 +353,40 @@ class BrowserAudio {
   }
 
   play(name: string, options?: { loop?: boolean; volume?: number }) {
-    const file = this.soundFile(name)
+    const sound = this.soundObject(name)
+    const file = sound?.state.fileName
+    if (!sound || typeof file !== 'string' || !file || this.disposed) return
     const context = this.ensureContext()
-    if (!file || !context) return
+    if (!context) return
+    name = originalObjectReference(sound.id)
+    const loop = options?.loop === true
+    const existing = this.voices.get(name)
+    const loading = this.pending.get(name)
+    // Repeated Play from a running graph is not a request to restart a loop.
+    if (this.owners.get(name) === sound && loop && (existing?.source.loop || loading?.loop)) return
+    // Debounce duplicate one-shots from graph and UI in the same frame.
+    const now = performance.now()
+    if (this.owners.get(name) === sound && !loop && (loading || (existing && now - (this.lastStarts.get(name) ?? -Infinity) < 70))) return
     this.stop(name)
-    const request = {}
+    const request = { file, loop, sound }
+    this.owners.set(name, sound)
+    this.lastStarts.set(name, now)
     this.pending.set(name, request)
     void this.buffer(file).then(buffer => {
       // A stop() while the buffer loaded cancels the request, as it would have
       // stopped a voice that was already playing.
-      if (this.pending.get(name) !== request) return
+      if (this.disposed || this.pending.get(name) !== request) return
+      if (this.soundObject(name) !== sound) { this.stop(name); return }
       this.pending.delete(name)
-      if (!buffer || this.voices.has(name)) return
+      if (!buffer || this.voices.has(name)) { if (!this.voices.has(name)) this.owners.delete(name); return }
       const source = context.createBufferSource()
       source.buffer = buffer
-      source.loop = options?.loop === true
+      source.loop = loop
       const gain = context.createGain()
-      const state = this.soundObject(name)?.state ?? {}
+      const state = sound.state
       gain.gain.value = Number(state.gain ?? options?.volume ?? 1)
+      const pitch = Number(state.pitch ?? 1)
+      if (Number.isFinite(pitch) && pitch > 0) source.playbackRate.value = pitch
       source.connect(gain)
       const panner = typeof context.createStereoPanner === 'function' ? context.createStereoPanner() : undefined
       const voice = { source, gain, ...(panner ? { panner } : {}) }
@@ -376,33 +396,41 @@ class BrowserAudio {
         panner.connect(context.destination)
       } else gain.connect(context.destination)
       this.voices.set(name, voice)
-      source.onended = () => { if (this.voices.get(name)?.source === source) this.voices.delete(name) }
+      source.onended = () => {
+        if (this.voices.get(name)?.source === source) { this.voices.delete(name); this.owners.delete(name); this.lastStarts.delete(name) }
+        source.disconnect(); gain.disconnect(); panner?.disconnect()
+      }
       source.start()
-    }).catch(error => { console.error(error) })
+    }).catch(error => { if (this.pending.get(name) === request || this.owners.get(name) === sound && !this.pending.has(name)) this.stop(name); console.error(error) })
   }
 
   stop(name: string) {
+    name = this.key(name)
     this.pending.delete(name)
+    this.owners.delete(name)
+    this.lastStarts.delete(name)
     const voice = this.voices.get(name)
     if (!voice) return
     this.voices.delete(name)
+    voice.source.onended = null
     try { voice.source.stop() } catch { /* already stopped */ }
+    voice.source.disconnect()
     try { voice.gain.disconnect() } catch { /* already disconnected */ }
     try { voice.panner?.disconnect() } catch { /* already disconnected */ }
   }
 
   gain(name: string, value: number) {
-    const voice = this.voices.get(name)
+    const voice = this.voices.get(this.key(name))
     if (voice) voice.gain.gain.value = value
   }
 
   pitch(name: string, value: number) {
-    const voice = this.voices.get(name)
+    const voice = this.voices.get(this.key(name))
     if (voice) voice.source.playbackRate.value = value
   }
 
   pan(name: string, value: number) {
-    const voice = this.voices.get(name)
+    const voice = this.voices.get(this.key(name))
     if (voice?.panner) voice.panner.pan.value = value
   }
 
@@ -416,12 +444,23 @@ class BrowserAudio {
 
   /** `CKWaveSound::IsPlaying`: a decoded voice or a play request still loading its file. */
   playing(name: string): boolean {
-    return this.pending.has(name) || this.voices.has(name)
+    const key = this.key(name)
+    return this.pending.has(key) || this.voices.has(key)
+  }
+
+  // Documents can destroy sound objects without emitting a Stop block.
+  reconcile() {
+    for (const [key, owner] of this.owners) {
+      if (this.soundObject(key) !== owner) this.stop(key)
+    }
   }
 
   dispose() {
-    for (const name of [...this.voices.keys()]) this.stop(name)
-    void this.context?.close()
+    this.disposed = true
+    for (const name of [...this.owners.keys()]) this.stop(name)
+    this.pending.clear()
+    this.buffers.clear()
+    void this.context?.close().catch(() => {})
   }
 }
 
@@ -1667,6 +1706,7 @@ export class OriginalGraphHost {
       this.clock += elapsed
       this.pollInput()
       this.session!.step(elapsed, this.keys.heldKeys)
+      this.audio?.reconcile()
       this.patchScreenModes()
       this.view!.sync()
       this.syncLights()
