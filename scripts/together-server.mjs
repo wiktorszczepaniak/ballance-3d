@@ -1,3 +1,4 @@
+import * as gateCrypto from 'node:crypto';
 import {createServer} from 'node:http';
 import {request as httpsRequest} from 'node:https';
 import {pipeline,Readable} from 'node:stream';
@@ -95,8 +96,61 @@ function proxy(req,res,url){
  res.on('close',()=>{if(!res.writableEnded)upstream.destroy();});
  if(method==='POST'){req.on('aborted',()=>upstream.destroy());req.pipe(upstream);}else upstream.end();
 }
+/* GRAHUBA_ACCESS_GATE_V1: independent server-side access control */
+const grahubaGate=(()=>{
+ const code=process.env.GRAHUBA_ACCESS_CODE||'';
+ const key=gateCrypto.randomBytes(32),cookieName='grahuba_access';
+ let failures=0, resetAt=0;
+ const sign=v=>gateCrypto.createHmac('sha256',key).update(v).digest('hex');
+ const equal=(a,b)=>{const x=Buffer.from(a),y=Buffer.from(b);return x.length===y.length&&gateCrypto.timingSafeEqual(x,y)};
+ function authorized(req){
+  if(!code)return true;
+  const raw=(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(cookieName+'='))?.slice(cookieName.length+1)||'';
+  const [expires,nonce,mac,...rest]=raw.split('.');
+  return !rest.length&&/^\d{13}$/.test(expires||'')&&Number(expires)>Date.now()&&/^[a-f0-9]{32}$/.test(nonce||'')&&/^[a-f0-9]{64}$/.test(mac||'')&&equal(mac,sign(expires+'.'+nonce));
+ }
+ const esc=s=>s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ function nextPath(raw){
+  if(typeof raw!=='string'||raw.length>2048||!raw.startsWith('/')||raw.startsWith('//')||/[\r\n\\]/.test(raw))return '/';
+  try{const u=new URL(raw,'http://grahuba.local');if(u.origin!=='http://grahuba.local'||u.pathname.startsWith('//')||u.pathname.startsWith('/__grahuba/'))return '/';return u.pathname+u.search}catch{return '/'}
+ }
+ const headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','X-Robots-Tag':'noindex, nofollow','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"};
+ function page(res,next,status=200,message=''){
+  res.writeHead(status,{...headers,'Content-Type':'text/html; charset=utf-8'});
+  res.end('<!doctype html><html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GRAHUBA BUBA | Prywatna rozgrywka</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(ellipse at top,#301722,#0b0b0e 60%);color:#fff;font:16px system-ui,sans-serif}main{width:min(420px,calc(100% - 32px));padding:32px;background:#17171d;border:1px solid #ffffff20;border-radius:16px;box-shadow:0 20px 70px #0008}b{color:#fa3754;letter-spacing:2px;font-size:12px}h1{font-size:30px;margin:12px 0}p,label{color:#bbb}input,button{display:block;width:100%;margin:12px 0;padding:14px;border:1px solid #ffffff40;border-radius:7px;font:inherit}input{background:#0b0b0e;color:#fff;letter-spacing:4px}button{background:white;color:#111;font-weight:800;cursor:pointer}small{color:#ff8597}</style><main><b>GRAHUBA BUBA</b><h1>Podaj hasło</h1><p>Prywatna rozgrywka dla zaproszonych graczy.</p><form method="post" action="/__grahuba/login"><input type="hidden" name="next" value="'+esc(next)+'"><label for="password">Kod dostępu</label><input id="password" name="password" type="password" inputmode="numeric" autocomplete="off" required autofocus><small role="alert">'+esc(message)+'</small><button type="submit">▶ GRAJ</button></form></main></html>');
+ }
+ function http(req,res){
+  if(!code)return false;
+  const u=new URL(req.url,'http://grahuba.local');
+  if((req.method==='GET'||req.method==='HEAD')&&['/health','/healthz'].includes(u.pathname))return false;
+  if(u.pathname==='/__grahuba/login'){
+   if(req.method!=='POST'){res.writeHead(405,headers);res.end();return true}
+   if(req.headers['sec-fetch-site']==='cross-site'){res.writeHead(403,headers);res.end();return true}
+   if(Date.now()>resetAt){failures=0;resetAt=Date.now()+60000}
+   if(failures>=8){page(res,'/',429,'Za dużo prób. Spróbuj za minutę.');return true}
+   let body='',tooLarge=false;
+   req.setEncoding('utf8');
+   req.on('data',chunk=>{if(tooLarge)return;body+=chunk;if(body.length>2048){tooLarge=true;body='';res.writeHead(413,headers);res.end()}});
+   req.on('end',()=>{if(tooLarge)return;const form=new URLSearchParams(body);const next=nextPath(form.get('next'));
+    if(failures>=8){page(res,next,429,'Za dużo prób. Spróbuj za minutę.');return}
+    if(!equal(form.get('password')||'',code)){failures++;page(res,next,401,'Nieprawidłowe hasło.');return}
+    const value=(Date.now()+43200000)+'.'+gateCrypto.randomBytes(16).toString('hex');
+    res.writeHead(303,{...headers,Location:next,'Set-Cookie':cookieName+'='+value+'.'+sign(value)+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200'});res.end();
+   });
+   req.on('error',()=>{if(!res.headersSent)res.writeHead(400,headers);if(!res.writableEnded)res.end()});
+   return true;
+  }
+  if(authorized(req))return false;
+  if(req.method==='GET'&&(u.pathname==='/'||u.pathname.endsWith('.html')||(req.headers.accept||'').includes('text/html')||req.headers['sec-fetch-mode']==='navigate'))page(res,nextPath(req.url));
+  else{res.writeHead(401,{...headers,'Content-Type':'text/plain; charset=utf-8'});res.end('Podaj hasło na stronie gry.')}
+  return true;
+ }
+ return {http,authorized};
+})();
+
 const server=createServer(async(req,res)=>{
  try{
+  if(grahubaGate.http(req,res))return;
   const url=new URL(req.url,'http://localhost');
   if(url.pathname==='/api/pack/status'&&req.method==='GET'){
    if(!authorized(req))return json(res,200,{ready:false,authorized:false});
