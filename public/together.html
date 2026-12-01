@@ -4,7 +4,7 @@
 const $=id=>document.getElementById(id), status=$('status'), pick=$('pick'), input=$('files'), play=$('play'), progress=$('progress');
 const cacheName='ballance-together-original-v1', marker='/__together_pack_ready__';
 const cloudPick=$('cloudPick'),rar=$('rar');
-const CLOUD='https://ballance-private-importer.onrender.com', SESSION='ballance-cloud-import-job';
+const CLOUD='/api/import', SESSION='ballance-cloud-import-job';
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const types={json:'application/json',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',bmp:'image/bmp',ogg:'audio/ogg',m4a:'audio/mp4',wav:'audio/wav',txt:'text/plain; charset=windows-1252',avi:'video/x-msvideo',tdb:'application/octet-stream'};
 try {
@@ -17,10 +17,22 @@ try {
  pick.disabled=false;
  pick.onclick=()=>input.click();
  async function cloudJson(url,options){
-  const res=await fetch(CLOUD+url,{...options,cache:'no-store'});
-  const data=await res.json().catch(()=>({error:'Konwerter jeszcze niedostępny ('+res.status+')'}));
-  if(!res.ok)throw Error(data.error||'Błąd konwertera');
-  return data;
+  const method=options?.method||'GET';
+  for(let attempt=0;;attempt++){
+   try{
+    const res=await fetch(CLOUD+url,{...options,cache:'no-store'});
+    const data=await res.json().catch(()=>({error:'Konwerter niedostępny (HTTP '+res.status+')'}));
+    if(!res.ok){
+     const err=Error(data.error||'Błąd konwertera (HTTP '+res.status+')');
+     err.retryable=res.status>=500;throw err;
+    }
+    return data;
+   }catch(e){
+    if(method!=='GET'||attempt>=4||(!(e instanceof TypeError)&&!e.retryable))throw e;
+    status.textContent='Konwerter uruchamia się lub wznawia połączenie… próba '+(attempt+2)+'/5';
+    await pause(5000);
+   }
+  }
  }
  async function finishJob(id){
   const jobPath='/jobs/'+encodeURIComponent(id);
@@ -71,7 +83,8 @@ try {
    let id=sessionStorage.getItem(SESSION);
    if(file){
     status.textContent='Sprawdzanie dostępności konwertera…';
-    await cloudJson('/healthz');
+    const health=await cloudJson('/healthz');
+    if(!health.ready)throw Error('Konwerter nie jest skonfigurowany.');
     status.textContent='Wysyłanie archiwum do konwertera…';
     const result=await cloudJson('/jobs',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});
     id=result.id;sessionStorage.setItem(SESSION,id);
@@ -79,7 +92,7 @@ try {
    if(id)await finishJob(id);
   }catch(e){
    if(String(e.message).includes('Sesja wygasła'))sessionStorage.removeItem(SESSION);
-   status.textContent='Błąd: '+e.message+' — jeśli sesja nadal działa, odśwież stronę, aby wznowić.';
+   status.textContent='Błąd na etapie: '+status.textContent+' — '+e.message+(sessionStorage.getItem(SESSION)?' Odśwież stronę, aby wznowić sesję.':' Wybierz archiwum ponownie.');
   }finally{cloudPick.disabled=false;pick.disabled=false;rar.value='';}
  }
  cloudPick.disabled=false;cloudPick.onclick=()=>rar.click();
