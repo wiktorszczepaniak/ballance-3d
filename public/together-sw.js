@@ -1,4 +1,26 @@
 const CACHE='ballance-together-original-v1', READY='/__together_pack_ready__';
+let caseIndex;
+async function lookup(cache, pathname){
+ const direct=await cache.match(pathname);
+ if(direct)return direct;
+ if(!pathname.startsWith('/original/'))return undefined;
+ async function index(){
+  const map=new Map();
+  for(const key of await cache.keys()){
+   const path=new URL(key.url).pathname;
+   if(!path.startsWith('/original/'))continue;
+   const lower=path.toLowerCase();
+   if(map.has(lower)&&map.get(lower)!==path)map.set(lower,null);
+   else if(!map.has(lower))map.set(lower,path);
+  }
+  return map;
+ }
+ caseIndex??=index();
+ let match=(await caseIndex).get(pathname.toLowerCase());
+ let hit=match?await cache.match(match):undefined;
+ if(!hit){caseIndex=index();match=(await caseIndex).get(pathname.toLowerCase());hit=match?await cache.match(match):undefined;}
+ return hit;
+}
 self.addEventListener('install',e=>e.waitUntil(self.skipWaiting()));
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch',e=>{
@@ -6,7 +28,7 @@ self.addEventListener('fetch',e=>{
  if(e.request.method!=='GET'||u.origin!==self.location.origin||!u.pathname.startsWith('/original/'))return;
  e.respondWith((async()=>{
   const cache=await caches.open(CACHE);
-  const response=await cache.match(u.pathname);
+  const response=await lookup(cache,u.pathname);
   if(!response||!await cache.match(READY))return new Response('Import your local pack at /',{status:404});
   const range=e.request.headers.get('Range');
   if(!range)return response;
