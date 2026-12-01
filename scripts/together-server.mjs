@@ -1,6 +1,6 @@
 import {createServer} from 'node:http';
 import {request as httpsRequest} from 'node:https';
-import {pipeline} from 'node:stream';
+import {pipeline,Readable} from 'node:stream';
 import {createReadStream} from 'node:fs';
 import {stat,realpath} from 'node:fs/promises';
 import {timingSafeEqual,createHmac} from 'node:crypto';
@@ -11,12 +11,23 @@ const types={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=
 // without appropriate distribution rights. Keep the pack outside the git tree.
 const packRoot=process.env.BALLANCE_PACK_DIR ? resolve(process.env.BALLANCE_PACK_DIR) : null;
 const invite=process.env.BALLANCE_INVITE_TOKEN || '';
-const enabled=Boolean(packRoot && invite.length>=24);
+const proxyToken=process.env.BALLANCE_PACK_PROXY_TOKEN || '';
+const remotePack=proxyToken.length>=32;
+const enabled=Boolean((packRoot||remotePack) && invite.length>=24);
 const cookieValue=enabled?createHmac('sha256',invite).update('ballance-pack-access-v1').digest('hex'):'';
 const equal=(a,b)=>{const x=Buffer.from(a||''),y=Buffer.from(b||'');return x.length===y.length&&timingSafeEqual(x,y);};
 const authorized=req=>enabled&&equal(req.headers.cookie?.split(';').map(x=>x.trim()).find(x=>x.startsWith('ballance_access='))?.slice(16),cookieValue);
-async function packReady(){
- if(!enabled)return false;
+async function packState(){
+ if(!enabled)return {state:'disabled'};
+ if(remotePack){
+  try{const r=await fetch(importer+'/hosted/status',{headers:{'X-Pack-Token':proxyToken},signal:AbortSignal.timeout(12000)});if(r.ok)return await r.json();return {state:'error',progress:'Prywatny magazyn niedostępny (HTTP '+r.status+')'};}
+  catch{return {state:'queued',progress:'Uruchamianie magazynu assetów'};}
+ }
+ return {state:await localPackReady()?'ready':'queued'};
+}
+async function packReady(){return (await packState()).state==='ready';}
+async function localPackReady(){
+ if(!packRoot)return false;
  try{await Promise.all(['manifest.json','data-arrays.json','ui-data.json','install/files.json','graphs/intro.json','level_01.json'].map(async name=>{if(!(await stat(resolve(packRoot,name))).isFile())throw Error('missing');}));return true;}catch{return false;}
 }
 function json(res,status,data,headers={}){
@@ -24,6 +35,19 @@ function json(res,status,data,headers={}){
 }
 async function servePack(req,res,p){
  if(!authorized(req))return json(res,403,{error:'Prywatny pakiet niedostępny'});
+ if(remotePack){
+  try{
+   const encoded=p.slice('/original/'.length).split('/').map(encodeURIComponent).join('/');
+   const headers={'X-Pack-Token':proxyToken,'Accept-Encoding':'identity'};
+   if(req.headers.range)headers.Range=req.headers.range;
+   const response=await fetch(importer+'/hosted/file/'+encoded,{method:req.method,headers,signal:AbortSignal.timeout(120000)});
+   const out={'Cache-Control':response.ok?'private, max-age=3600':'no-store','X-Content-Type-Options':'nosniff'};
+   for(const key of ['content-type','content-length','content-range','accept-ranges']){const value=response.headers.get(key);if(value)out[key]=value;}
+   res.writeHead(response.status,out);
+   if(req.method==='HEAD'||!response.body)return res.end();
+   pipeline(Readable.fromWeb(response.body),res,()=>{});return;
+  }catch{if(res.headersSent)return res.destroy();return json(res,503,{error:'Magazyn assetów chwilowo niedostępny'});}
+ }
  const base=await realpath(packRoot),file=await realpath(resolve(base,'.'+p.slice('/original'.length)));
  if(!file.startsWith(base+sep))return json(res,403,{error:'Invalid path'});
  const info=await stat(file);
@@ -70,20 +94,23 @@ function proxy(req,res,url){
 const server=createServer(async(req,res)=>{
  try{
   const url=new URL(req.url,'http://localhost');
-  if(url.pathname==='/api/pack/status'&&req.method==='GET')return json(res,200,{ready:authorized(req)&&await packReady()});
+  if(url.pathname==='/api/pack/status'&&req.method==='GET'){
+   if(!authorized(req))return json(res,200,{ready:false,authorized:false});
+   const state=await packState();return json(res,200,{...state,ready:state.state==='ready',authorized:true});
+  }
   if(url.pathname==='/api/pack/join'&&req.method==='POST'){
    if(!enabled||req.headers.origin!==origin)return json(res,403,{error:'Prywatny pakiet niedostępny'});
    let body='';for await(const chunk of req){body+=chunk;if(body.length>1024)return json(res,400,{error:'Invalid invitation'});}
    let token;try{token=JSON.parse(body).token;}catch{return json(res,400,{error:'Invalid invitation'});}
-   if(typeof token!=='string'||!equal(token,invite)||!await packReady())return json(res,403,{error:'Nieprawidłowe zaproszenie lub pakiet niedostępny'});
-   return json(res,200,{ready:true},{'Set-Cookie':'ballance_access='+cookieValue+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000'});
+   if(typeof token!=='string'||!equal(token,invite))return json(res,403,{error:'Nieprawidłowe zaproszenie'});
+   return json(res,200,{authorized:true},{'Set-Cookie':'ballance_access='+cookieValue+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000'});
   }
   if(url.pathname.startsWith('/api/import/'))return proxy(req,res,url);
   if(!['GET','HEAD'].includes(req.method)){res.writeHead(405);res.end();return;}
   let p=decodeURIComponent(new URL(req.url,'http://localhost').pathname);
   if(p==='/healthz'){res.writeHead(200,{'Content-Type':'text/plain'});res.end('ok');return;}
   if(p.startsWith('/original/'))return await servePack(req,res,p);
-  if(p==='/')p=authorized(req)&&await packReady()?'/index.html':'/together.html';
+  if(p==='/')p='/together.html';
   const file=resolve(root,'.'+p);
   if(!file.startsWith(root+sep)){res.writeHead(403);res.end();return;}
   const info=await stat(file);
