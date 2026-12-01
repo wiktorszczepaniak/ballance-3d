@@ -12,12 +12,20 @@ try {
  if(invitation){
   status.textContent='Uruchamianie gry…';
   const res=await fetch('/api/pack/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:invitation})});
-  if(!res.ok)throw Error('Prywatny pakiet nie jest jeszcze dostępny lub zaproszenie jest nieprawidłowe.');
-  history.replaceState(null,'',location.pathname);location.replace('/index.html');
-  await new Promise(()=>{});
+  if(!res.ok)throw Error('Prywatny pakiet niedostępny lub zaproszenie jest nieprawidłowe.');
+  history.replaceState(null,'',location.pathname);
  }
- const serverPack=await fetch('/api/pack/status',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null);
- if(serverPack?.ready){location.replace('/index.html');await new Promise(()=>{});}
+ let serverPack=await fetch('/api/pack/status',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null);
+ if(invitation||serverPack?.authorized){
+  document.querySelectorAll('main button,main details').forEach(el=>el.hidden=true);
+  for(;;){
+   if(serverPack?.ready){location.replace('/index.html');await new Promise(()=>{});}
+   status.textContent=serverPack?.progress||'Przygotowanie gry na serwerze…';
+   if(serverPack?.state==='error')status.textContent+=' (ponawiam połączenie)';
+   await pause(serverPack?.state==='error'?15000:3000);
+   serverPack=await fetch('/api/pack/status',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null);
+  }
+ }
  if(!('serviceWorker' in navigator)||!('caches' in window))throw Error('Wymagany aktualny Chrome lub Edge oraz HTTPS.');
  await navigator.serviceWorker.register('/together-sw.js',{scope:'/'});
  await navigator.serviceWorker.ready;
