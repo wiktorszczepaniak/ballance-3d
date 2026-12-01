@@ -17,7 +17,11 @@ export function loadOriginalGraph(name: string): Promise<OriginalGraphData | und
   const key = name.toLowerCase()
   let pending = graphCache.get(key)
   if (!pending) {
-    pending = loadJson<OriginalGraphData>(`/original/graphs/${key}.json`)
+    pending = (async () => {
+      const lower = await loadJson<OriginalGraphData>(`/original/graphs/${encodeURIComponent(key)}.json`)
+      if (lower || key === name) return lower
+      return loadJson<OriginalGraphData>(`/original/graphs/${encodeURIComponent(name)}.json`)
+    })()
     graphCache.set(key, pending)
   }
   return pending
