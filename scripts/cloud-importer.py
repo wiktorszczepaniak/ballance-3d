@@ -5,6 +5,8 @@ import json
 import mimetypes
 import os
 import pathlib
+import re
+from urllib.parse import quote
 import secrets
 import shutil
 import signal
@@ -25,6 +27,11 @@ LOCK=threading.RLock()
 JOB=None
 TTL=1800
 TIMEOUT=900
+HOSTED=None
+SOURCE_ID=os.getenv('BALLANCE_DRIVE_FILE_ID','')
+PROXY_TOKEN=os.getenv('BALLANCE_PACK_PROXY_TOKEN','')
+DRIVE_KEY=os.getenv('BALLANCE_DRIVE_SERVICE_ACCOUNT','')
+HOSTED_ENABLED=bool(SOURCE_ID and DRIVE_KEY and len(PROXY_TOKEN)>=32 and EXPECTED and SIZE)
 
 def update(job,**kwargs):
  with LOCK:job.update(kwargs)
@@ -57,6 +64,7 @@ def convert(job):
         '--output',win(pack),'--work',win(work),'--no-ffmpeg']
   update(job,progress='Inicjalizacja konwertera Wine')
   env=os.environ.copy();env['PYTHONUTF8']='1'
+  for key in ('BALLANCE_DRIVE_SERVICE_ACCOUNT','BALLANCE_PACK_PROXY_TOKEN'):env.pop(key,None)
   process=subprocess.Popen(args,cwd=ROOT,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
                            text=True,encoding='utf-8',errors='replace',start_new_session=True)
   timed=threading.Event()
@@ -113,6 +121,40 @@ def convert(job):
   try:subprocess.run(['wineserver','-k'],timeout=10,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
   except Exception:pass
 
+def fetch_hosted(job):
+ try:
+  from google.oauth2.service_account import Credentials
+  from google.auth.transport.requests import AuthorizedSession
+  credentials=Credentials.from_service_account_info(json.loads(DRIVE_KEY),scopes=['https://www.googleapis.com/auth/drive.readonly'])
+  update(job,progress='Pobieranie archiwum z prywatnego Dysku')
+  digest=hashlib.sha256();total=0
+  with AuthorizedSession(credentials) as session:
+   with session.get('https://www.googleapis.com/drive/v3/files/'+quote(SOURCE_ID,safe=''),params={'alt':'media'},stream=True,timeout=(20,120)) as response:
+    if response.status_code!=200:raise ValueError('Drive HTTP '+str(response.status_code))
+    with (job['dir']/'source.rar').open('wb') as out:
+     for block in response.iter_content(65536):
+      total+=len(block)
+      if total>SIZE:raise ValueError('Nieprawidłowy rozmiar archiwum')
+      digest.update(block);out.write(block)
+  if total!=SIZE or not hmac.compare_digest(digest.hexdigest(),EXPECTED):raise ValueError('Nieprawidłowa suma kontrolna archiwum')
+  convert(job)
+ except Exception as e:
+  shutil.rmtree(job['dir'],ignore_errors=True)
+  # Do not expose credentials or request contents in errors.
+  update(job,state='error',progress='Nie udało się odczytać prywatnego źródła ('+type(e).__name__+')',finished=time.time())
+  print('Hosted source failed:',type(e).__name__,flush=True)
+
+def hosted_job():
+ global HOSTED
+ with LOCK:
+  if HOSTED and HOSTED['state']=='error' and time.time()-HOSTED.get('finished',0)>120:
+   HOSTED=None
+  if HOSTED is None:
+   if JOB and JOB['state'] in ('uploading','queued','converting'):return None
+   HOSTED={'dir':pathlib.Path(tempfile.mkdtemp(prefix='ballance-hosted-')),'state':'queued','progress':'Przygotowanie serwera'}
+   threading.Thread(target=fetch_hosted,args=(HOSTED,),daemon=True).start()
+  return HOSTED
+
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,fmt,*args):pass # URLs contain private job tokens.
  def setup(self):
@@ -144,6 +186,7 @@ class Handler(BaseHTTPRequestHandler):
   except ValueError:size=0
   if size!=SIZE or size>100*1024**2:return self.reply(400,{'error':'Wybierz dokładnie dostarczone archiwum Ballance.'})
   with LOCK:
+   if HOSTED and HOSTED['state'] in ('queued','converting'):return self.reply(409,{'error':'Konwerter przygotowuje pakiet serwerowy'})
    if JOB:return self.reply(409,{'error':'Konwerter zajęty. Dokończ bieżący import lub spróbuj po wygaśnięciu sesji.'})
    job={'id':secrets.token_urlsafe(32),'dir':pathlib.Path(tempfile.mkdtemp(prefix='ballance-job-')),
         'state':'uploading','progress':'Odbieranie archiwum'}
@@ -170,7 +213,46 @@ class Handler(BaseHTTPRequestHandler):
   with LOCK:
    if not JOB or not hmac.compare_digest(parts[2],JOB['id']):return None,parts
    return JOB,parts
+ def hosted_get(self,head=False):
+  if not HOSTED_ENABLED or not hmac.compare_digest(self.headers.get('X-Pack-Token',''),PROXY_TOKEN):return self.reply(403,{'error':'Not authorized'})
+  path=urlsplit(self.path).path
+  job=hosted_job()
+  if not job:return self.reply(200,{'state':'queued','progress':'Konwerter zajęty'})
+  if path=='/hosted/status':return self.reply(200,{'state':job['state'],'progress':job['progress']})
+  if not path.startswith('/hosted/file/') or job['state']!='ready':return self.reply(503,{'error':'Pack not ready'})
+  pack=(job['dir']/'pack').resolve()
+  file=(pack/unquote(path[len('/hosted/file/'):])).resolve()
+  if not file.is_relative_to(pack) or not file.is_file():return self.reply(404,{'error':'Missing asset'})
+  size=file.stat().st_size;start=0;end=size-1;status=200
+  range_header=self.headers.get('Range')
+  if range_header:
+   match=re.fullmatch(r'bytes=(\d*)-(\d*)',range_header)
+   if not match or not any(match.groups()):return self.reply(416,{'error':'Invalid range'})
+   start=int(match[1]) if match[1] else max(0,size-int(match[2]))
+   end=min(end,int(match[2])) if match[1] and match[2] else end
+   if start>=size or start>end:return self.reply(416,{'error':'Invalid range'})
+   status=206
+  self.send_response(status)
+  self.send_header('Cache-Control','private, max-age=3600')
+  self.send_header('Content-Type',mimetypes.guess_type(file.name)[0] or 'application/octet-stream')
+  self.send_header('Content-Length',str(max(0,end-start+1)))
+  self.send_header('Accept-Ranges','bytes')
+  if status==206:self.send_header('Content-Range',f'bytes {start}-{end}/{size}')
+  self.end_headers()
+  if head:return
+  try:
+   with file.open('rb') as src:
+    src.seek(start);remaining=end-start+1
+    while remaining>0:
+     block=src.read(min(65536,remaining))
+     if not block:break
+     self.wfile.write(block);remaining-=len(block)
+  except (BrokenPipeError,ConnectionResetError):pass
+ def do_HEAD(self):
+  if self.path.startswith('/hosted/file/'):return self.hosted_get(True)
+  self.send_response(405);self.end_headers()
  def do_GET(self):
+  if self.path.startswith('/hosted/'):return self.hosted_get()
   expire()
   if self.path in ('/','/healthz'):return self.reply(200,{'service':'ballance-importer','ready':bool(EXPECTED and SIZE)})
   if self.headers.get('Origin')!=ORIGIN:return self.reply(403,{'error':'Origin not permitted'})
