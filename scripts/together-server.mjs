@@ -1,7 +1,8 @@
 import {createServer} from 'node:http';
 import {request as httpsRequest} from 'node:https';
 import {pipeline,Readable} from 'node:stream';
-import {createReadStream} from 'node:fs';
+import {createReadStream,existsSync} from 'node:fs';
+import {createGzip} from 'node:zlib';
 import {stat,realpath} from 'node:fs/promises';
 import {timingSafeEqual,createHmac} from 'node:crypto';
 import {resolve,extname,sep} from 'node:path';
@@ -9,10 +10,11 @@ const root=resolve('dist/client');
 const types={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json','.webmanifest':'application/manifest+json','.wasm':'application/wasm','.svg':'image/svg+xml','.png':'image/png','.jpg':'image/jpeg','.ico':'image/x-icon'};
 // Optional server-hosted converted pack; never enable on a public endpoint
 // without appropriate distribution rights. Keep the pack outside the git tree.
-const packRoot=process.env.BALLANCE_PACK_DIR ? resolve(process.env.BALLANCE_PACK_DIR) : null;
+const staged=resolve('.local/hosted-pack');
+const packRoot=process.env.BALLANCE_PACK_DIR ? resolve(process.env.BALLANCE_PACK_DIR) : existsSync(resolve(staged,'.verified-pack.json'))?staged:null;
 const invite=process.env.BALLANCE_INVITE_TOKEN || '';
 const proxyToken=process.env.BALLANCE_PACK_PROXY_TOKEN || '';
-const remotePack=proxyToken.length>=32;
+const remotePack=!packRoot && proxyToken.length>=32;
 const enabled=Boolean((packRoot||remotePack) && invite.length>=24);
 const cookieValue=enabled?createHmac('sha256',invite).update('ballance-pack-access-v1').digest('hex'):'';
 const equal=(a,b)=>{const x=Buffer.from(a||''),y=Buffer.from(b||'');return x.length===y.length&&timingSafeEqual(x,y);};
@@ -53,7 +55,9 @@ async function servePack(req,res,p){
  const info=await stat(file);
  if(!info.isFile())return json(res,404,{error:'Missing asset'});
  const extra={'.ogg':'audio/ogg','.m4a':'audio/mp4','.wav':'audio/wav','.bmp':'image/bmp','.avi':'video/x-msvideo','.txt':'text/plain; charset=windows-1252'};
- const headers={'Content-Type':types[extname(file)]||extra[extname(file)]||'application/octet-stream','Cache-Control':'private, max-age=3600','Accept-Ranges':'bytes','X-Content-Type-Options':'nosniff'};
+ const headers={'Content-Type':types[extname(file)]||extra[extname(file)]||'application/octet-stream','Cache-Control':'private, max-age=86400','Accept-Ranges':'bytes','X-Content-Type-Options':'nosniff'};
+ const gzip=req.method==='GET'&&!req.headers.range&&info.size>1024&&['.json','.txt','.js','.svg'].includes(extname(file))&&/\bgzip\b/.test(req.headers['accept-encoding']||'');
+ if(gzip){res.writeHead(200,{...headers,'Content-Encoding':'gzip','Vary':'Accept-Encoding'});pipeline(createReadStream(file),createGzip(),res,()=>{});return;}
  let start=0,end=info.size-1,status=200;
  if(req.headers.range){
   const m=/^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
@@ -121,4 +125,4 @@ const server=createServer(async(req,res)=>{
  }catch{res.writeHead(404);res.end('Not found');}
 });
 server.requestTimeout=300000;
-server.listen(Number(process.env.PORT)||10000,'0.0.0.0');
+server.listen(Number(process.env.PORT)||10000,'0.0.0.0',()=>console.log('Ballance asset mode:',packRoot?'staged build':remotePack?'remote fallback':'local imports'));
