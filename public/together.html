@@ -1,8 +1,11 @@
 <!doctype html><html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ballance Together</title><style>
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(ellipse at top,#405b78,#101d30 70%);color:#e8eefa;font:16px system-ui}main{width:min(580px,92vw);padding:36px;border:1px solid #71869b55;border-radius:20px;background:#16253bd9;box-shadow:0 20px 70px #0006}h1{font-size:36px;margin:6px 0}small{letter-spacing:.2em;color:#9eb8d3}p,li{line-height:1.55;color:#b9c9dc}button,a.action{display:inline-block;border:0;border-radius:8px;background:#d3ad73;color:#152239;font:600 16px system-ui;padding:13px 20px;cursor:pointer;text-decoration:none}button:disabled{opacity:.5;cursor:default}a{color:#c3d9ee}code{overflow-wrap:anywhere}progress{width:100%}#status{min-height:2em}#play[hidden]{display:none}
-</style><main><small>GRAHUBA BUBA / 2004</small><h1>Ballance Together</h1><p>Oryginalna kampania. Wybierz lokalny pakiet danych utworzony przez importer Ballance 3D. Pliki pozostają w tej przeglądarce.</p><details><summary>Jak przygotować pakiet?</summary><ol><li>Rozpakuj własną kopię Ballance.</li><li><a href="https://github.com/wiktorszczepaniak/ballance-3d/archive/refs/heads/main.zip">Pobierz kod portu</a> i rozpakuj.</li><li>Uruchom <code>Setup-Ballance.bat</code>, wskaż folder gry, pomiń opcjonalny IVP.</li><li>Wybierz wygenerowany folder <code>.local/original</code> poniżej.</li></ol></details><p><input id="files" type="file" webkitdirectory multiple hidden><button id="pick" disabled>Importuj pakiet</button> <a class="action" id="play" href="/index.html" hidden>Graj</a></p><progress id="progress" value="0" max="1" hidden></progress><p id="status" role="status">Przygotowanie przeglądarki…</p><p><small style="letter-spacing:0">Multiplayer i generator tras: kolejne etapy.</small></p></main><script type="module">
+</style><main><small>GRAHUBA BUBA / 2004</small><h1>Ballance Together</h1><p>Oryginalna kampania. Wybierz archiwum Ballance, a konwerter automatycznie przygotuje pakiet do gry. Gotowe dane zapiszą się lokalnie w przeglądarce.</p><p><input id="rar" type="file" accept=".rar" hidden><button id="cloudPick" disabled>Wybierz archiwum RAR</button></p><p style="font-size:13px">Import automatyczny wysyła kopię archiwum do prywatnej sesji konwertera na Renderze. Dane nie są publikowane; po zapisaniu w przeglądarce sesja jest usuwana. Wygasają też automatycznie po 30 minutach od zakończenia konwersji.</p><details><summary>Alternatywa: import lokalnego pakietu</summary><ol><li>Rozpakuj własną kopię Ballance.</li><li><a href="https://github.com/wiktorszczepaniak/ballance-3d/archive/refs/heads/main.zip">Pobierz kod portu</a> i rozpakuj.</li><li>Uruchom <code>Setup-Ballance.bat</code>, wskaż folder gry, pomiń opcjonalny IVP.</li><li>Wybierz wygenerowany folder <code>.local/original</code> poniżej.</li></ol></details><p><input id="files" type="file" webkitdirectory multiple hidden><button id="pick" disabled>Importuj pakiet</button> <a class="action" id="play" href="/index.html" hidden>Graj</a></p><progress id="progress" value="0" max="1" hidden></progress><p id="status" role="status">Przygotowanie przeglądarki…</p><p><small style="letter-spacing:0">Multiplayer i generator tras: kolejne etapy.</small></p></main><script type="module">
 const $=id=>document.getElementById(id), status=$('status'), pick=$('pick'), input=$('files'), play=$('play'), progress=$('progress');
 const cacheName='ballance-together-original-v1', marker='/__together_pack_ready__';
+const cloudPick=$('cloudPick'),rar=$('rar');
+const CLOUD='https://ballance-private-importer.onrender.com', SESSION='ballance-cloud-import-job';
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const types={json:'application/json',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',bmp:'image/bmp',ogg:'audio/ogg',m4a:'audio/mp4',wav:'audio/wav',txt:'text/plain; charset=windows-1252',avi:'video/x-msvideo',tdb:'application/octet-stream'};
 try {
  if(!('serviceWorker' in navigator)||!('caches' in window))throw Error('Wymagany aktualny Chrome lub Edge oraz HTTPS.');
@@ -10,9 +13,79 @@ try {
  await navigator.serviceWorker.ready;
  if(!navigator.serviceWorker.controller) await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>reject(Error('Odśwież stronę, aby aktywować importer.')),10000);navigator.serviceWorker.addEventListener('controllerchange',()=>{clearTimeout(timeout);resolve()},{once:true});if(navigator.serviceWorker.controller){clearTimeout(timeout);resolve();}});
  const cache=await caches.open(cacheName);
- if(await cache.match(marker)){play.hidden=false;status.textContent='Pakiet zapisany. Możesz grać.';}else status.textContent='Wybierz folder .local/original.';
+ if(await cache.match(marker)){play.hidden=false;status.textContent='Pakiet zapisany. Możesz grać.';}else status.textContent='Wybierz archiwum RAR lub folder .local/original.';
  pick.disabled=false;
  pick.onclick=()=>input.click();
+ async function cloudJson(url,options){
+  const res=await fetch(CLOUD+url,{...options,cache:'no-store'});
+  const data=await res.json().catch(()=>({error:'Konwerter jeszcze niedostępny ('+res.status+')'}));
+  if(!res.ok)throw Error(data.error||'Błąd konwertera');
+  return data;
+ }
+ async function finishJob(id){
+  const jobPath='/jobs/'+encodeURIComponent(id);
+  for(;;){
+   const info=await cloudJson(jobPath);
+   status.textContent=info.progress;
+   if(info.state==='error'){
+    await cloudJson(jobPath,{method:'DELETE'}).catch(()=>{});
+    sessionStorage.removeItem(SESSION);
+    throw Error(info.progress);
+   }
+   if(info.state==='ready'){
+    const files=info.files;
+    if(!Array.isArray(files)||!files.some(f=>f.path==='manifest.json'))throw Error('Niekompletny pakiet');
+    await navigator.storage?.persist?.().catch(()=>false);
+    play.hidden=true;
+    await caches.delete(cacheName);
+    const target=await caches.open(cacheName);
+    const total=files.reduce((sum,f)=>sum+f.size,0);
+    progress.hidden=false;progress.max=total;progress.value=0;
+    let next=0,done=0;
+    async function worker(){
+     for(;;){
+      const f=files[next++];if(!f)return;
+      if(f.path.split('/').some(s=>!s||s==='.'||s==='..'))throw Error('Nieprawidłowa ścieżka');
+      const path=f.path.split('/').map(encodeURIComponent).join('/');
+      const res=await fetch(CLOUD+jobPath+'/file/'+path,{cache:'no-store'});
+      if(!res.ok||!res.body)throw Error('Nie udało się pobrać '+f.path);
+      const type=types[f.path.split('.').pop().toLowerCase()]||'application/octet-stream';
+      await target.put('/original/'+path,new Response(res.body,{headers:{'Content-Type':type,'Content-Length':String(f.size)}}));
+      done+=f.size;progress.value=done;status.textContent='Zapisywanie pakietu: '+Math.round(done/1048576)+' / '+Math.round(total/1048576)+' MB';
+     }
+    }
+    const results=await Promise.allSettled([worker(),worker(),worker()]);
+    const failed=results.find(r=>r.status==='rejected');if(failed)throw failed.reason;
+    await target.put(marker,new Response('ready'));
+    sessionStorage.removeItem(SESSION);
+    await cloudJson(jobPath,{method:'DELETE'}).catch(()=>{});
+    play.hidden=false;status.textContent='Pakiet zapisany. Możesz grać.';
+    return;
+   }
+   await pause(2500);
+  }
+ }
+ async function runCloud(file){
+  cloudPick.disabled=true;pick.disabled=true;progress.hidden=true;
+  try{
+   let id=sessionStorage.getItem(SESSION);
+   if(file){
+    status.textContent='Sprawdzanie dostępności konwertera…';
+    await cloudJson('/healthz');
+    status.textContent='Wysyłanie archiwum do konwertera…';
+    const result=await cloudJson('/jobs',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});
+    id=result.id;sessionStorage.setItem(SESSION,id);
+   }
+   if(id)await finishJob(id);
+  }catch(e){
+   if(String(e.message).includes('Sesja wygasła'))sessionStorage.removeItem(SESSION);
+   status.textContent='Błąd: '+e.message+' — jeśli sesja nadal działa, odśwież stronę, aby wznowić.';
+  }finally{cloudPick.disabled=false;pick.disabled=false;rar.value='';}
+ }
+ cloudPick.disabled=false;cloudPick.onclick=()=>rar.click();
+ rar.onchange=()=>{const file=rar.files[0];if(file)void runCloud(file);};
+ if(sessionStorage.getItem(SESSION))void runCloud(null);
+
  input.onchange=async()=>{
   const files=Array.from(input.files);if(!files.length)return;
   pick.disabled=true;progress.hidden=false;
