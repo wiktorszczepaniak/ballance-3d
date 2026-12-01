@@ -86,6 +86,22 @@ def convert(job):
   install.write_text(json.dumps(meta,indent=2),encoding='utf-8')
   required=['manifest.json','data-arrays.json','ui-data.json','install/files.json']+[f'level_{i:02d}.json' for i in range(1,13)]
   if not all((pack/p).is_file() for p in required):raise ValueError('Niekompletny pakiet po konwersji')
+  # Graph loader requests lowercase paths; Windows preserves the source's mixed case.
+  docs=['base','Intro','Language','Sound','Menu','Gameplay','AnimTrafo','Camera','Levelinit','Balls','MenuLevel','Musicfiles','P_Extra_Life','P_Extra_Point','P_Modul_01','P_Modul_34','PC_TwoFlames','PS_FourFlames','PE_Balloon','P_Trafo_Stone','P_Trafo_Wood','P_Ball_Paper','P_Ball_Stone','P_Ball_Wood','P_Box','P_Dome','Tutorial','P_Modul_03','P_Modul_08','P_Modul_17','P_Modul_18','P_Modul_19','P_Modul_25','P_Modul_26','P_Modul_29','P_Modul_30','P_Modul_37','P_Modul_41','P_Trafo_Paper']+[f'Level_{i:02d}' for i in range(1,13)]
+  for directory in ('graphs','objects'):
+   files_by_name={p.stem.casefold():p for p in (pack/directory).glob('*.json')}
+   missing=[doc for doc in docs if doc.casefold() not in files_by_name]
+   if missing:raise ValueError('Niekompletny eksport '+directory+': '+', '.join(missing))
+   for doc in docs:
+    source=files_by_name[doc.casefold()]
+    target=source.with_name((doc.lower() if directory=='graphs' else doc)+'.json')
+    data=json.loads(source.read_text(encoding='utf-8'))
+    if directory=='graphs' and not all(k in data for k in ('nodes','roots','links')):
+     raise ValueError('Nieprawidłowy graf: '+doc)
+    if directory=='objects' and not isinstance(data.get('objects'),list):
+     raise ValueError('Nieprawidłowa tabela obiektów: '+doc)
+    if source!=target:source.rename(target)
+
   files=[{'path':p.relative_to(pack).as_posix(),'size':p.stat().st_size} for p in sorted(pack.rglob('*')) if p.is_file()]
   if len(files)>5000 or sum(f['size'] for f in files)>800*1024**2:raise ValueError('Pakiet wyjściowy za duży')
   shutil.rmtree(game,ignore_errors=True);shutil.rmtree(work,ignore_errors=True)
