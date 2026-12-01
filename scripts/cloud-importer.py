@@ -79,7 +79,9 @@ def convert(job):
    for line in process.stdout:
     line=line.strip()
     if line:tail.append(line[:300])
-    if line.startswith('STEP '):update(job,progress=line)
+    if line.startswith('STEP '):
+     update(job,progress=line)
+     if job is HOSTED:print('Hosted build:',line,flush=True)
    code=process.wait()
   finally:timer.cancel()
   if timed.is_set():raise ValueError('Przekroczono limit czasu konwersji')
@@ -114,9 +116,11 @@ def convert(job):
   if len(files)>5000 or sum(f['size'] for f in files)>800*1024**2:raise ValueError('Pakiet wyjściowy za duży')
   shutil.rmtree(game,ignore_errors=True);shutil.rmtree(work,ignore_errors=True)
   update(job,state='ready',progress='Pakiet gotowy',files=files,finished=time.time())
+  if job is HOSTED:print('Hosted build ready:',len(files),'files',sum(f['size'] for f in files),'bytes',flush=True)
  except Exception as e:
   shutil.rmtree(job['dir'],ignore_errors=True)
   update(job,state='error',progress=str(e)[:1800],finished=time.time())
+  if job is HOSTED:print('Hosted conversion failed:',str(e)[:500],flush=True)
  finally:
   try:subprocess.run(['wineserver','-k'],timeout=10,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
   except Exception:pass
@@ -219,6 +223,9 @@ class Handler(BaseHTTPRequestHandler):
   job=hosted_job()
   if not job:return self.reply(200,{'state':'queued','progress':'Konwerter zajęty'})
   if path=='/hosted/status':return self.reply(200,{'state':job['state'],'progress':job['progress']})
+  if path=='/hosted/index':
+   if job['state']!='ready':return self.reply(503,{'error':'Pack not ready'})
+   return self.reply(200,{'files':job['files'],'sourceSha256':EXPECTED})
   if not path.startswith('/hosted/file/') or job['state']!='ready':return self.reply(503,{'error':'Pack not ready'})
   pack=(job['dir']/'pack').resolve()
   file=(pack/unquote(path[len('/hosted/file/'):])).resolve()
