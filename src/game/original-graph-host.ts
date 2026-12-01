@@ -287,6 +287,7 @@ class BrowserAudio {
   /** The play request still waiting for its buffer, per sound; stop() cancels it. */
   private readonly pending = new Map<string, { file: string; loop: boolean; sound: OriginalObject }>()
   private readonly owners = new Map<string, OriginalObject>()
+  private readonly playingFiles = new Map<string, string>()
   private readonly lastStarts = new Map<string, number>()
   private disposed = false
   private readonly contextOf: () => OriginalContext
@@ -363,13 +364,14 @@ class BrowserAudio {
     const existing = this.voices.get(name)
     const loading = this.pending.get(name)
     // Repeated Play from a running graph is not a request to restart a loop.
-    if (this.owners.get(name) === sound && loop && (existing?.source.loop || loading?.loop)) return
+    if (this.owners.get(name) === sound && this.playingFiles.get(name) === file && loop && (existing?.source.loop || loading?.loop)) return
     // Debounce duplicate one-shots from graph and UI in the same frame.
     const now = performance.now()
-    if (this.owners.get(name) === sound && !loop && (loading || (existing && now - (this.lastStarts.get(name) ?? -Infinity) < 70))) return
+    if (this.owners.get(name) === sound && this.playingFiles.get(name) === file && !loop && (loading || (existing && !existing.source.loop && now - (this.lastStarts.get(name) ?? -Infinity) < 70))) return
     this.stop(name)
     const request = { file, loop, sound }
     this.owners.set(name, sound)
+    this.playingFiles.set(name, file)
     this.lastStarts.set(name, now)
     this.pending.set(name, request)
     void this.buffer(file).then(buffer => {
@@ -378,13 +380,14 @@ class BrowserAudio {
       if (this.disposed || this.pending.get(name) !== request) return
       if (this.soundObject(name) !== sound) { this.stop(name); return }
       this.pending.delete(name)
-      if (!buffer || this.voices.has(name)) { if (!this.voices.has(name)) this.owners.delete(name); return }
+      if (!buffer || this.voices.has(name)) { if (!this.voices.has(name)) this.stop(name); return }
       const source = context.createBufferSource()
       source.buffer = buffer
       source.loop = loop
       const gain = context.createGain()
       const state = sound.state
-      gain.gain.value = Number(state.gain ?? options?.volume ?? 1)
+      const volume = Number(state.gain ?? options?.volume ?? 1)
+      gain.gain.value = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 1
       const pitch = Number(state.pitch ?? 1)
       if (Number.isFinite(pitch) && pitch > 0) source.playbackRate.value = pitch
       source.connect(gain)
@@ -397,17 +400,19 @@ class BrowserAudio {
       } else gain.connect(context.destination)
       this.voices.set(name, voice)
       source.onended = () => {
-        if (this.voices.get(name)?.source === source) { this.voices.delete(name); this.owners.delete(name); this.lastStarts.delete(name) }
+        if (this.voices.get(name)?.source === source) { this.voices.delete(name); this.owners.delete(name); this.playingFiles.delete(name); this.lastStarts.delete(name) }
         source.disconnect(); gain.disconnect(); panner?.disconnect()
       }
-      source.start()
-    }).catch(error => { if (this.pending.get(name) === request || this.owners.get(name) === sound && !this.pending.has(name)) this.stop(name); console.error(error) })
+      this.lastStarts.set(name, performance.now())
+      try { source.start() } catch (error) { this.stop(name); throw error }
+    }).catch(error => { if (this.pending.get(name) === request) this.stop(name); console.error(error) })
   }
 
   stop(name: string) {
     name = this.key(name)
     this.pending.delete(name)
     this.owners.delete(name)
+    this.playingFiles.delete(name)
     this.lastStarts.delete(name)
     const voice = this.voices.get(name)
     if (!voice) return
@@ -421,17 +426,17 @@ class BrowserAudio {
 
   gain(name: string, value: number) {
     const voice = this.voices.get(this.key(name))
-    if (voice) voice.gain.gain.value = value
+    if (voice && Number.isFinite(value)) voice.gain.gain.value = Math.max(0, Math.min(1, value))
   }
 
   pitch(name: string, value: number) {
     const voice = this.voices.get(this.key(name))
-    if (voice) voice.source.playbackRate.value = value
+    if (voice && Number.isFinite(value) && value >= 0) voice.source.playbackRate.value = value === 0 ? 1 : value
   }
 
   pan(name: string, value: number) {
     const voice = this.voices.get(this.key(name))
-    if (voice?.panner) voice.panner.pan.value = value
+    if (voice?.panner && Number.isFinite(value)) voice.panner.pan.value = Math.max(-1, Math.min(1, value))
   }
 
   properties(name: string) {
