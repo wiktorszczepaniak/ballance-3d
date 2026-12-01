@@ -29,7 +29,7 @@ self.addEventListener('fetch',e=>{
  e.respondWith((async()=>{
   const cache=await caches.open(CACHE);
   const response=await lookup(cache,u.pathname);
-  if(!response||!await cache.match(READY))return new Response('Import your local pack at /',{status:404});
+  if(!response||!await cache.match(READY))return fetch(e.request);
   const range=e.request.headers.get('Range');
   if(!range)return response;
   const bytes=await response.arrayBuffer(),size=bytes.byteLength,m=/^bytes=(\d*)-(\d*)$/.exec(range);
