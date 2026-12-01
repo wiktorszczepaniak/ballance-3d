@@ -1,0 +1,39 @@
+<!doctype html><html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ballance Together</title><style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(ellipse at top,#405b78,#101d30 70%);color:#e8eefa;font:16px system-ui}main{width:min(580px,92vw);padding:36px;border:1px solid #71869b55;border-radius:20px;background:#16253bd9;box-shadow:0 20px 70px #0006}h1{font-size:36px;margin:6px 0}small{letter-spacing:.2em;color:#9eb8d3}p,li{line-height:1.55;color:#b9c9dc}button,a.action{display:inline-block;border:0;border-radius:8px;background:#d3ad73;color:#152239;font:600 16px system-ui;padding:13px 20px;cursor:pointer;text-decoration:none}button:disabled{opacity:.5;cursor:default}a{color:#c3d9ee}code{overflow-wrap:anywhere}progress{width:100%}#status{min-height:2em}#play[hidden]{display:none}
+</style><main><small>GRAHUBA BUBA / 2004</small><h1>Ballance Together</h1><p>Oryginalna kampania. Wybierz lokalny pakiet danych utworzony przez importer Ballance 3D. Pliki pozostają w tej przeglądarce.</p><details><summary>Jak przygotować pakiet?</summary><ol><li>Rozpakuj własną kopię Ballance.</li><li><a href="https://github.com/wiktorszczepaniak/ballance-3d/archive/refs/heads/main.zip">Pobierz kod portu</a> i rozpakuj.</li><li>Uruchom <code>Setup-Ballance.bat</code>, wskaż folder gry, pomiń opcjonalny IVP.</li><li>Wybierz wygenerowany folder <code>.local/original</code> poniżej.</li></ol></details><p><input id="files" type="file" webkitdirectory multiple hidden><button id="pick" disabled>Importuj pakiet</button> <a class="action" id="play" href="/index.html" hidden>Graj</a></p><progress id="progress" value="0" max="1" hidden></progress><p id="status" role="status">Przygotowanie przeglądarki…</p><p><small style="letter-spacing:0">Multiplayer i generator tras: kolejne etapy.</small></p></main><script type="module">
+const $=id=>document.getElementById(id), status=$('status'), pick=$('pick'), input=$('files'), play=$('play'), progress=$('progress');
+const cacheName='ballance-together-original-v1', marker='/__together_pack_ready__';
+const types={json:'application/json',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',bmp:'image/bmp',ogg:'audio/ogg',m4a:'audio/mp4',wav:'audio/wav',txt:'text/plain; charset=windows-1252',avi:'video/x-msvideo',tdb:'application/octet-stream'};
+try {
+ if(!('serviceWorker' in navigator)||!('caches' in window))throw Error('Wymagany aktualny Chrome lub Edge oraz HTTPS.');
+ await navigator.serviceWorker.register('/together-sw.js',{scope:'/'});
+ await navigator.serviceWorker.ready;
+ if(!navigator.serviceWorker.controller) await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>reject(Error('Odśwież stronę, aby aktywować importer.')),10000);navigator.serviceWorker.addEventListener('controllerchange',()=>{clearTimeout(timeout);resolve()},{once:true});if(navigator.serviceWorker.controller){clearTimeout(timeout);resolve();}});
+ const cache=await caches.open(cacheName);
+ if(await cache.match(marker)){play.hidden=false;status.textContent='Pakiet zapisany. Możesz grać.';}else status.textContent='Wybierz folder .local/original.';
+ pick.disabled=false;
+ pick.onclick=()=>input.click();
+ input.onchange=async()=>{
+  const files=Array.from(input.files);if(!files.length)return;
+  pick.disabled=true;progress.hidden=false;
+  try {
+   const entries=files.map(f=>({f,path:f.webkitRelativePath.split('/').slice(1).join('/')}));
+   const names=new Set(entries.map(e=>e.path));
+   for(const name of ['manifest.json','data-arrays.json','level_01.json','ui-data.json'])if(!names.has(name))throw Error('To nie jest przekonwertowany pakiet: brakuje '+name);
+   for(const {path} of entries)if(!path||path.split('/').some(s=>!s||s==='.'||s==='..'))throw Error('Nieprawidłowa ścieżka.');
+   JSON.parse(await entries.find(e=>e.path==='manifest.json').f.text());
+   await navigator.storage?.persist?.().catch(()=>false);
+   play.hidden=true;
+   await caches.delete(cacheName);
+   const target=await caches.open(cacheName);
+   progress.max=entries.length;progress.value=0;
+   for(const {f,path} of entries){
+    const type=types[path.split('.').pop().toLowerCase()]||'application/octet-stream';
+    await target.put('/original/'+path.split('/').map(encodeURIComponent).join('/'),new Response(f,{headers:{'Content-Type':type,'Content-Length':String(f.size)}}));
+    progress.value++;status.textContent='Import: '+progress.value+' / '+entries.length;
+   }
+   await target.put(marker,new Response('ready'));play.hidden=false;status.textContent='Pakiet zapisany lokalnie. Możesz grać.';
+  }catch(e){status.textContent='Błąd: '+e.message;}finally{pick.disabled=false;input.value='';}
+ };
+}catch(e){status.textContent=e.message;}
+</script></html>
