@@ -19,7 +19,8 @@
     "cf-typegen": "wrangler types",
     "harness": "node scripts/harness.ts",
     "test": "node scripts/test-suite.mjs",
-    "test:local": "node scripts/test-suite.mjs --require-local"
+    "test:local": "node scripts/test-suite.mjs --require-local",
+    "postbuild:rapier": "node scripts/stage-private-pack.mjs"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.20.0",
