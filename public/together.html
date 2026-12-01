@@ -8,6 +8,16 @@ const CLOUD='/api/import', SESSION='ballance-cloud-import-job';
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 const types={json:'application/json',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',bmp:'image/bmp',ogg:'audio/ogg',m4a:'audio/mp4',wav:'audio/wav',txt:'text/plain; charset=windows-1252',avi:'video/x-msvideo',tdb:'application/octet-stream'};
 try {
+ const invitation=new URLSearchParams(location.hash.slice(1)).get('join');
+ if(invitation){
+  status.textContent='Uruchamianie gry…';
+  const res=await fetch('/api/pack/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:invitation})});
+  if(!res.ok)throw Error('Prywatny pakiet nie jest jeszcze dostępny lub zaproszenie jest nieprawidłowe.');
+  history.replaceState(null,'',location.pathname);location.replace('/index.html');
+  await new Promise(()=>{});
+ }
+ const serverPack=await fetch('/api/pack/status',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null);
+ if(serverPack?.ready){location.replace('/index.html');await new Promise(()=>{});}
  if(!('serviceWorker' in navigator)||!('caches' in window))throw Error('Wymagany aktualny Chrome lub Edge oraz HTTPS.');
  await navigator.serviceWorker.register('/together-sw.js',{scope:'/'});
  await navigator.serviceWorker.ready;
